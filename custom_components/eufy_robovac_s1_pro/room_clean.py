@@ -285,6 +285,37 @@ def parse_timers(value: str) -> list[dict]:
     return out
 
 
+def signature(rooms: list[int], hour: int, minute: int, cycle: int = 0) -> dict:
+    """Merkmal einer selbst angelegten Aufgabe, wie es im Store landet.
+
+    Die Aufgaben-ID taugt dafuer nicht: wir senden immer ID 1, und was das
+    Geraet daraus macht, ist nicht belegt. Uhrzeit, Raumliste und Zyklus
+    dagegen meldet es so zurueck, wie wir sie geschickt haben.
+    """
+    return {"hour": int(hour), "minute": int(minute),
+            "rooms": [int(r) for r in rooms], "cycle": int(cycle)}
+
+
+def matches(timer: dict, sig: dict) -> bool:
+    """Passt eine gemeldete Aufgabe zu einem gespeicherten Merkmal?
+
+    Stunde oder Minute 0 fehlen im Protobuf (proto3 laesst Nullwerte weg) und
+    kommen deshalb als None an - beides zaehlt hier als 0.
+    """
+    return (
+        int(timer.get("hour") or 0) == int(sig.get("hour") or 0)
+        and int(timer.get("minute") or 0) == int(sig.get("minute") or 0)
+        and list(timer.get("rooms") or []) == list(sig.get("rooms") or [])
+        and int(timer.get("cycle") or 0) == int(sig.get("cycle") or 0)
+    )
+
+
+def own_timers(value: str, sigs: list[dict]) -> list[dict]:
+    """Alle gemeldeten Aufgaben, die zu einem der Merkmale passen."""
+    return [t for t in parse_timers(value)
+            if t["id"] is not None and any(matches(t, s) for s in sigs)]
+
+
 def find_timer_id(value: str, hour: int, minute: int) -> int | None:
     """Sucht die Aufgaben-ID zu einer Uhrzeit - fuers Abbrechen."""
     for t in parse_timers(value):

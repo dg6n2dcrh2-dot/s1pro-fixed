@@ -14,6 +14,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_COORDINATOR, CONF_DISCOVERED_DEVICES, DOMAIN, PLATFORMS, CONF_IP_ADDRESS
@@ -39,6 +40,13 @@ CONF_LOCAL_CACHE = "local_cache"
 # Home Assistant wiederholt "noch nicht bereit" sonst alle 80 Sekunden, und eufy sperrt
 # bei zu vielen Logins (HTTP 429) nur noch laenger.
 CLOUD_RETRY_MIN = timedelta(minutes=15)
+
+# Merkmale der selbst angelegten Einmal-Aufgaben, dauerhaft in .storage.
+# Ohne das blieben Aufgaben nach einem Neustart oder Fehlschlag im Roboter
+# liegen, bis die Liste voll ist und er neue Auftraege stillschweigend ablehnt.
+OWN_TIMERS_STORE_KEY = f"{DOMAIN}.own_timers"
+OWN_TIMERS_STORE_VERSION = 1
+PURGE_MAX_ROUNDS = 20
 
 CLEAN_ROOMS_SCHEMA = vol.Schema(
     {
@@ -296,83 +304,166 @@ def _async_register_services(hass: HomeAssistant) -> None:
                     found.append(coordinator)
         return found
 
+    store = Store(hass, OWN_TIMERS_STORE_VERSION, OWN_TIMERS_STORE_KEY)
+
+    async def _load_own() -> dict:
+        """Gespeicherte Merkmale eigener Aufgaben, je Geraet."""
+        cache = hass.data.get(f"{DOMAIN}_own_timers")
+        if cache is None:
+            cache = (await store.async_load()) or {}
+            hass.data[f"{DOMAIN}_own_timers"] = cache
+        return cache
+
+    async def _save_own(device_id: str, sigs: list[dict]) -> None:
+        cache = await _load_own()
+        if sigs:
+            cache[device_id] = sigs
+        else:
+            cache.pop(device_id, None)
+        await store.async_save(cache)
+
+    async def _purge_own(coordinator) -> tuple[int, bool]:
+        """Loescht alle selbst angelegten Einmal-Aufgaben auf einem Geraet.
+
+        Aufgaben aus der App passen zu keinem gespeicherten Merkmal und bleiben
+        stehen. Liefert (geloescht, Liste gesehen). Ohne Antwort des Geraets
+        bleibt der Store unveraendert, damit nichts in Vergessenheit geraet.
+        """
+        sigs = (await _load_own()).get(coordinator.device_id, [])
+        if not sigs:
+            return 0, True
+        removed = 0
+        current = await coordinator.async_send_timer(rc.request(rc.M_INQUIRY))
+        if current is None:
+            logger.warning("Aufraeumen: Roboter meldet keine Aufgabenliste")
+            return 0, False
+        last_count = None
+        for _ in range(PURGE_MAX_ROUNDS):
+            try:
+                own = rc.own_timers(current, sigs)
+            except Exception:
+                logger.exception("Aufraeumen: Aufgabenliste nicht lesbar")
+                return removed, False
+            if not own:
+                break
+            if last_count is not None and len(own) >= last_count:
+                # Loeschen wirkt nicht - lieber aufhoeren als endlos schleifen.
+                logger.warning(
+                    "Aufraeumen: %s eigene Aufgabe(n) lassen sich nicht loeschen", len(own)
+                )
+                break
+            last_count = len(own)
+            target = own[0]
+            logger.info(
+                "Aufraeumen: loesche Aufgabe %s (%02d:%02d, Raeume %s)",
+                target["id"], target["hour"], target["minute"], target["rooms"],
+            )
+            await coordinator.async_send_timer(rc.delete_value(target["id"]))
+            removed += 1
+            current = await coordinator.async_send_timer(rc.request(rc.M_INQUIRY))
+            if current is None:
+                logger.warning("Aufraeumen: keine Antwort nach dem Loeschen")
+                return removed, False
+        # Nur Merkmale behalten, zu denen noch etwas auf dem Geraet liegt.
+        try:
+            left = [s for s in sigs
+                    if any(rc.matches(t, s) for t in rc.parse_timers(current))]
+        except Exception:
+            left = sigs
+        await _save_own(coordinator.device_id, left)
+        return removed, True
+
     async def _handle_clean_rooms(call: ServiceCall) -> None:
-        """Raumreinigung ueber eine einmalige Aufgabe ausloesen."""
+        """Raumreinigung ueber eine einmalige Aufgabe ausloesen.
+
+        Ablauf je Geraet: eigene alte Aufgaben loeschen, neue anlegen, per
+        Abfrage pruefen. Nur wenn die Aufgabe danach in der Liste steht, gibt
+        es clean_scheduled - sonst clean_rejected mit Grund.
+        """
         rooms = [int(r) for r in call.data["rooms"]]
         delay = int(call.data.get("delay", 120))
         cycle = int(call.data.get("cycle", 0))
         repeats = int(call.data.get("repeats", 1))
+        names = ", ".join(rc.ROOMS.get(r, str(r)) for r in rooms)
+
+        def _reject(reason: str) -> None:
+            logger.warning("clean_rooms: %s nicht geplant - %s", names, reason)
+            hass.bus.async_fire(
+                f"{DOMAIN}_clean_rejected",
+                {"rooms": rooms, "names": names, "reason": reason},
+            )
+
         for coordinator in _coordinators():
-            # Saugstufe, Wassermenge und Wischen aus dem Live-Zustand uebernehmen,
-            # damit eine Einstellung fuer manuelle und geplante Reinigung gilt.
-            params = rc.params_from_dps(coordinator.data)
-            value, start = rc.clean_rooms_value(
-                rooms, delay=delay, cycle=cycle, repeats=repeats, **params
-            )
-            names = ", ".join(rc.ROOMS.get(r, str(r)) for r in rooms)
-            logger.info(
-                "clean_rooms: %s um %02d:%02d (in %s s), fan=%s water=%s mop=%s x%s",
-                names, start.hour, start.minute, delay,
-                params["fan"], params["water"], params["mop"], repeats,
-            )
-            try:
-                await coordinator.tuya_client.async_set({rc.DPS_TIMER: value})
-            except Exception:
-                logger.exception("clean_rooms: Schreiben auf DPS %s fehlgeschlagen", rc.DPS_TIMER)
-                continue
-            hass.data[f"{DOMAIN}_pending_clean"] = (start.hour, start.minute)
+            async with coordinator.timer_lock:
+                try:
+                    await _purge_own(coordinator)
+                except Exception:
+                    logger.exception("clean_rooms: Aufraeumen fehlgeschlagen")
+
+                # Saugstufe, Wassermenge und Wischen aus dem Live-Zustand uebernehmen,
+                # damit eine Einstellung fuer manuelle und geplante Reinigung gilt.
+                params = rc.params_from_dps(coordinator.data)
+                value, start = rc.clean_rooms_value(
+                    rooms, delay=delay, cycle=cycle, repeats=repeats, **params
+                )
+                sig = rc.signature(rooms, start.hour, start.minute, cycle)
+                logger.info(
+                    "clean_rooms: %s um %02d:%02d (in %s s), fan=%s water=%s mop=%s x%s",
+                    names, start.hour, start.minute, delay,
+                    params["fan"], params["water"], params["mop"], repeats,
+                )
+                try:
+                    await coordinator.async_send_timer(value)
+                except Exception:
+                    logger.exception(
+                        "clean_rooms: Schreiben auf DPS %s fehlgeschlagen", rc.DPS_TIMER
+                    )
+                    _reject("schreiben fehlgeschlagen")
+                    continue
+
+                # Einmal-Aufgaben sofort merken - auch ungeprueft. Liegt sie doch
+                # auf dem Geraet, raeumt der naechste Lauf sie weg.
+                if not cycle:
+                    sigs = list((await _load_own()).get(coordinator.device_id, []))
+                    sigs.append(sig)
+                    await _save_own(coordinator.device_id, sigs)
+
+                try:
+                    current = await coordinator.async_send_timer(rc.request(rc.M_INQUIRY))
+                except Exception:
+                    logger.exception("clean_rooms: Abfrage fehlgeschlagen")
+                    current = None
+                if current is None:
+                    _reject("keine Antwort auf die Abfrage")
+                    continue
+                try:
+                    found = any(rc.matches(t, sig) for t in rc.parse_timers(current))
+                except Exception:
+                    logger.exception("clean_rooms: Aufgabenliste nicht lesbar")
+                    found = False
+                if not found:
+                    _reject("Aufgabe fehlt in der Liste des Roboters")
+                    continue
+
             hass.bus.async_fire(
                 f"{DOMAIN}_clean_scheduled",
                 {"rooms": rooms, "names": names, "start": start.isoformat()},
             )
 
     async def _handle_cancel_clean(call: ServiceCall) -> None:
-        """Loescht die zuletzt selbst geplante Aufgabe.
+        """Loescht alle selbst angelegten Einmal-Aufgaben.
 
-        Nur diese eine - vom Benutzer in der App angelegte Einmal-Aufgaben
-        bleiben unangetastet. Ohne gemerkte Startzeit passiert nichts.
+        Erkannt werden sie am gespeicherten Merkmal (Uhrzeit, Raeume) - das
+        ueberlebt auch einen Neustart. Aufgaben aus der App bleiben stehen.
         """
-        pending = hass.data.get(f"{DOMAIN}_pending_clean")
-        if pending is None:
-            logger.info("cancel_clean: keine selbst geplante Aufgabe bekannt")
-            hass.bus.async_fire(f"{DOMAIN}_clean_cancelled", {"removed": 0})
-            return
-        hour, minute = pending
         removed = 0
         for coordinator in _coordinators():
-            # Der zwischengespeicherte Stand kennt die eben angelegte Aufgabe
-            # womoeglich noch nicht - deshalb vorher aktiv nachfragen.
-            try:
-                await coordinator.tuya_client.async_set(
-                    {rc.DPS_TIMER: rc.request(rc.M_INQUIRY)}
-                )
-                await asyncio.sleep(1)
-                await coordinator.async_request_refresh()
-            except Exception:
-                logger.exception("cancel_clean: Abfrage fehlgeschlagen")
-            current = (coordinator.data or {}).get(rc.DPS_TIMER)
-            if not current:
-                logger.warning("cancel_clean: DPS %s ist unbekannt", rc.DPS_TIMER)
-                continue
-            try:
-                timer_id = rc.find_timer_id(current, hour, minute)
-            except Exception:
-                logger.exception("cancel_clean: Aufgabenliste nicht lesbar")
-                continue
-            if timer_id is None:
-                logger.info(
-                    "cancel_clean: keine Einmal-Aufgabe um %02d:%02d gefunden", hour, minute
-                )
-                continue
-            try:
-                await coordinator.tuya_client.async_set(
-                    {rc.DPS_TIMER: rc.delete_value(timer_id)}
-                )
-                removed += 1
-            except Exception:
-                logger.exception("cancel_clean: Loeschen von Aufgabe %s fehlgeschlagen", timer_id)
-        if removed:
-            hass.data.pop(f"{DOMAIN}_pending_clean", None)
+            async with coordinator.timer_lock:
+                try:
+                    n, _ = await _purge_own(coordinator)
+                    removed += n
+                except Exception:
+                    logger.exception("cancel_clean: Aufraeumen fehlgeschlagen")
         logger.info("cancel_clean: %s Aufgabe(n) geloescht", removed)
         hass.bus.async_fire(f"{DOMAIN}_clean_cancelled", {"removed": removed})
 

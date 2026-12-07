@@ -36,7 +36,9 @@ clean_rooms:
   description: >-
     Legt eine einmalige Aufgabe für die gewählten Räume an. Der Roboter startet
     sie selbst, sobald die Minute erreicht ist. Umgeht damit den defekten
-    Raumbefehl auf DPS 152.
+    Raumbefehl auf DPS 152. Eigene ältere Einmal-Aufgaben werden vorher gelöscht.
+    Steht die neue danach nicht in der Liste des Roboters, gibt es das Ereignis
+    eufy_robovac_s1_pro_clean_rejected statt eufy_robovac_s1_pro_clean_scheduled.
   fields:
     rooms:
       name: Räume
@@ -65,10 +67,7 @@ clean_rooms:
           min: 0
           max: 127
 
-cancel_clean:
-  name: Geplante Reinigung abbrechen
-  description: >-
-    Löscht alle einmaligen Aufgaben. Wiederkehrende Zeitpläne bleiben unangetastet.
+
     repeats:
       name: Durchgänge
       description: Wie oft jeder Raum gereinigt wird.
@@ -77,6 +76,12 @@ cancel_clean:
         number:
           min: 1
           max: 2
+
+cancel_clean:
+  name: Geplante Reinigung abbrechen
+  description: >-
+    Löscht alle selbst angelegten Einmal-Aufgaben, auch solche aus früheren
+    Läufen. Aufgaben aus der App und wiederkehrende Zeitpläne bleiben unangetastet.
 
 refresh_local_key:
   name: Local Key neu holen

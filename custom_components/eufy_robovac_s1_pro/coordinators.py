@@ -1,8 +1,12 @@
+from __future__ import annotations
+
+import asyncio
 import hashlib
 import logging
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from .room_clean import DPS_TIMER
 from .tuya import Message, TuyaDevice
 
 logger = logging.getLogger(__name__)
@@ -29,6 +33,10 @@ class EufyTuyaDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(*args, **kwargs)
 
         self.tuya_client = TuyaDevice(device_id=device_id, local_key=local_key, host=host)
+        self.device_id = device_id
+        self._timer_waiter: asyncio.Future | None = None
+        # Schuetzt die Folge "aufraeumen - anlegen - pruefen" vor parallelen Aufrufen.
+        self.timer_lock = asyncio.Lock()
 
         extra_handler_list = [self.handle_tuya_message]
 
@@ -68,7 +76,36 @@ class EufyTuyaDataUpdateCoordinator(DataUpdateCoordinator):
         return existing_dps
 
     async def handle_tuya_message(self, message, _):
-        self.handle_new_dps(dict(message.payload["dps"]), async_set_updated_data_upon_change=True)
+        dps = dict(message.payload["dps"])
+        self.handle_new_dps(dps, async_set_updated_data_upon_change=True)
+        # Antwort auf eine Zeitplan-Anfrage (DPS 164) an einen wartenden Aufrufer
+        # weitergeben. Antworten auf die regelmaessige Statusabfrage (GET) zaehlen
+        # nicht: die liefern womoeglich noch den alten Stand.
+        waiter = self._timer_waiter
+        if (
+            waiter is not None
+            and not waiter.done()
+            and message.command != Message.GET_COMMAND
+            and DPS_TIMER in dps
+        ):
+            waiter.set_result(dps[DPS_TIMER])
+
+    async def async_send_timer(self, value: str, timeout: float = 3.0) -> str | None:
+        """Schreibt einen Wert auf DPS 164 und wartet auf die Antwort des Geraets.
+
+        Liefert den gemeldeten DPS-164-Wert oder None, wenn keine Antwort kam.
+        Schreibfehler werden weitergereicht.
+        """
+        waiter = asyncio.get_running_loop().create_future()
+        self._timer_waiter = waiter
+        try:
+            await self.tuya_client.async_set({DPS_TIMER: value})
+            return await asyncio.wait_for(waiter, timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            if self._timer_waiter is waiter:
+                self._timer_waiter = None
 
     async def _async_update_data(self):
         # note: this will call the tuya message handler above
