@@ -166,7 +166,7 @@ def build_timer(rooms: list[int], hour: int, minute: int,
     if mop and water:
         params += _lf(3, _vf(1, water))
     if mop:
-        params += _lf(4, _vf(1, 1))
+        params += _lf(4, _vf(1, 2))
     params += _lf(5, b"")
     for order, rid in enumerate(rooms):
         params += _lf(6, _vf(1, rid) + _vf(2, order))
